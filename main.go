@@ -46,14 +46,18 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, port int, path string) error {
+func run(ctx context.Context, port int, path string) (runErr error) {
 	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	store, err := openStore(initCtx, path)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("abrir base de datos: %w", err)
 	}
-	defer store.Close()
+	defer func() {
+		if err := store.Close(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("cerrar base de datos: %w", err))
+		}
+	}()
 
 	listener, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
@@ -66,30 +70,38 @@ func run(ctx context.Context, port int, path string) error {
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	return serveHTTP(ctx, srv, listener, 10*time.Second)
+}
+
+func serveHTTP(ctx context.Context, srv *http.Server, listener net.Listener, gracePeriod time.Duration) error {
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- srv.Serve(listener) }()
 	log.Printf("Servicio REST escuchando en %s", listener.Addr())
 
+	var serveErr error
+	serveFinished := false
 	select {
-	case err := <-serveDone:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("servidor HTTP: %w", err)
-		}
-		return nil
+	case serveErr = <-serveDone:
+		serveFinished = true
 	case <-ctx.Done():
 		log.Print("Apagando servidor...")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), gracePeriod)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		_ = srv.Close()
-		<-serveDone
-		return fmt.Errorf("apagar servidor: %w", err)
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		shutdownErr = errors.Join(fmt.Errorf("apagar servidor HTTP: %w", shutdownErr), srv.Close())
 	}
-	if err := <-serveDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("servidor HTTP: %w", err)
+	if !serveFinished {
+		serveErr = <-serveDone
 	}
-	log.Print("Servidor detenido")
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("servidor HTTP: %w", serveErr))
+	}
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	log.Print("Servidor HTTP detenido")
 	return nil
 }
